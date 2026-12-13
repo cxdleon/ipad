@@ -57,7 +57,7 @@ cp "$APP" "Payload/$APP.app/"
 cp Info.plist "Payload/$APP.app/"
 printf 'APPL????' > "Payload/$APP.app/PkgInfo"
 chmod 0755 "Payload/$APP.app/$APP"
-for f in index.html app.js app.css shim.js plugin.js logo.jpg logo-mark.png; do
+for f in index.html app.js app.css shim.js engine.js plugin.js dg_plist.html logo.jpg logo-mark.png; do
   if [[ ! -f "web/$f" ]]; then
     echo "::error::缺少 web/$f" >&2
     exit 1
@@ -115,6 +115,8 @@ required = [
     base + 'web/app.css',
     base + 'web/shim.js',
     base + 'web/plugin.js',
+    base + 'web/engine.js',
+    base + 'web/dg_plist.html',
     base + 'web/logo.jpg',
     base + 'web/logo-mark.png',
     base + 'Icon-60@3x.png',

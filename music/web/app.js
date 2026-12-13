@@ -53,9 +53,9 @@
   var CURATED = [
     { name: '华语热歌', q: '华语 热门', color: 'linear-gradient(135deg,#ff6b6b,#c92a2a)' },
     { name: '粤语经典', q: '粤语 经典', color: 'linear-gradient(135deg,#4dd0c1,#2a7f9e)' },
-    { name: '轻音乐', q: '轻音乐 纯音乐', color: 'linear-gradient(135deg,#7c9cff,#3b5bdb)' },
+    { name: '轻音乐', q: '轻音乐 纯音乐', color: 'linear-gradient(135deg,#FF8A5B,#3b5bdb)' },
     { name: '摇滚现场', q: '摇滚 乐队', color: 'linear-gradient(135deg,#ffa94d,#d9480f)' },
-    { name: '民谣时光', q: '民谣', color: 'linear-gradient(135deg,#b197fc,#6741d9)' },
+    { name: '民谣时光', q: '民谣', color: 'linear-gradient(135deg,#FF6FA5,#6741d9)' },
     { name: '电子节奏', q: '电子 舞曲', color: 'linear-gradient(135deg,#63e6be,#0ca678)' }
   ];
 
@@ -180,7 +180,7 @@
   }
 
   /* Native player -> UI */
-  window.__player = function (ev) {
+  window.__appPlayer = function (ev) {
     if (!ev) return;
     var k = ev.ev;
 
@@ -952,7 +952,7 @@
     });
   }
 
-  window.__onUrl = function (id, url) {
+  window.__appOnUrl = function (id, url) {
     var p = S.pending[id];
     if (!p) { window.__dgLog('result', id + ' no-pending ' + (url ? 'url' : 'empty')); return; }
     delete S.pending[id];
@@ -1036,11 +1036,11 @@
 
   /* ================= views ================= */
 
-  var TITLES = { home: '推荐', search: '搜索', fav: '收藏', playlist: '歌单', mine: '我的' };
+  var TITLES = { home: '发现', search: '搜索', fav: '收藏', playlist: '歌单', mine: '我的' };
 
   function switchTab(tab, keepScroll) {
     S.tab = tab;
-    $('abTitle').textContent = TITLES[tab] || '推荐';
+    $('abTitle').textContent = TITLES[tab] || '发现';
     Array.prototype.forEach.call(document.querySelectorAll('.view'), function (v) {
       v.classList.remove('active');
     });
@@ -1097,7 +1097,7 @@
       return '<div class="chart-card" data-chart="' + c.id + '">' +
         '<div class="cc-head"><span class="cc-name">' + esc(c.name) + '</span>' +
         '<span class="cc-upd">' + esc(c.tag) + '</span></div>' + lines +
-        '<div class="cc-line" style="margin-top:6px;color:#5f6d84">点击查看完整榜单</div></div>';
+        '<div class="cc-line" style="margin-top:6px;color:#7C6A76">点击查看完整榜单</div></div>';
     }).join('');
   }
 
@@ -1193,7 +1193,7 @@
             '<div class="pr-icon">&#9776;</div>' +
             '<div class="pr-text"><strong>' + esc(p.name) + '</strong>' +
             '<small>' + p.songs.length + ' 首</small></div>' +
-            '<div class="pr-icon" style="background:none;color:#5f6d84">&#8250;</div></div>';
+            '<div class="pr-icon" style="background:none;color:#7C6A76">&#8250;</div></div>';
         }).join('')
       : '<div class="empty">还没有歌单<small>点「新建歌单」创建一个</small></div>';
   }
@@ -1246,7 +1246,7 @@
           var on = S.current && sameSong(s, S.current);
           return '<div class="song-row" data-ctx="queue" data-i="' + i + '">' +
             '<div class="idx">' + (on ? '&#9835;' : (i + 1)) + '</div>' +
-            '<div class="s-main"><span class="s-name" style="' + (on ? 'color:#6de3cd' : '') + '">' + esc(s.name) + '</span>' +
+            '<div class="s-main"><span class="s-name" style="' + (on ? 'color:#FF416C' : '') + '">' + esc(s.name) + '</span>' +
             '<span class="s-sub">' + esc(s.singer || '') + '</span></div>' +
             '<div class="s-artist"></div><div class="s-dur"></div>' +
             '<div class="s-ops"><button data-act="play">&#9654;</button></div></div>';
@@ -1375,7 +1375,7 @@
     $('dgModalTitle').textContent = title;
     var body = $('dgModalBody');
     body.innerHTML = '<input id="dgAskInput" style="width:100%;padding:11px 14px;border-radius:10px;' +
-      'border:1px solid #2a3448;background:#0f1420;color:#e9eef7;outline:none;margin-bottom:14px">' +
+      'border:1px solid #2a3448;background:#0f1420;color:#F7F2F5;outline:none;margin-bottom:14px">' +
       '<div style="display:flex;gap:10px;justify-content:flex-end">' +
       '<button class="linkbtn" id="dgAskCancel">取消</button>' +
       '<button class="primary" id="dgAskOk" style="padding:9px 22px;border-radius:9px">确定</button></div>';
@@ -1394,8 +1394,24 @@
   /* ================= events ================= */
 
   Array.prototype.forEach.call(document.querySelectorAll('.tab'), function (b) {
-    b.addEventListener('click', function () { switchTab(b.getAttribute('data-tab')); });
+    b.addEventListener('click', function () {
+      /* 榜单 / 歌单 和 APK 一样是独立页面（assets/dg_plist.html） */
+      var go = b.getAttribute('data-go');
+      if (go) { location.href = 'dg_plist.html?mode=' + go; return; }
+      switchTab(b.getAttribute('data-tab'));
+    });
   });
+
+  /* dg_plist 的导航条用 index.html?tab=xxx 回到主界面 */
+  (function () {
+    var m = /[?&]tab=([a-z]+)/.exec(location.search || '');
+    if (m) {
+      var t = m[1];
+      if (['home', 'search', 'fav', 'playlist', 'mine'].indexOf(t) >= 0) {
+        setTimeout(function () { switchTab(t); }, 60);
+      }
+    }
+  })();
 
   $('btnRefresh').addEventListener('click', function () {
     if (S.tab === 'home') {

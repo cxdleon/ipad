@@ -127,4 +127,333 @@
     },
     log: function (msg) { post({ op: 'log', msg: String(msg).slice(0, 400) }); }
   };
+
+  /* ================================================================
+   *  DGNative — the APK's @JavascriptInterface, re-implemented in JS.
+   *
+   *  assets/dg_plist.html (榜单 / 歌单) calls this synchronously, so it
+   *  cannot round-trip through postMessage. Two things make it work:
+   *    1. the page is served over http://127.0.0.1:PORT, so a *synchronous*
+   *       XMLHttpRequest to /proxy is same-origin (no CORS, no async gap);
+   *    2. the player state is cached locally and kept fresh by the native
+   *       player's __player events, so state()/lyric() can answer instantly.
+   * ================================================================ */
+
+  /* ---------- synchronous http (loopback proxy -> NSURLSession) ---------- */
+  var PROXY_OK = false;
+  function proxyGet(url, ref) {
+    try {
+      var x = new XMLHttpRequest();
+      /* 注意：同步请求上设置 timeout 会抛 InvalidAccessError（规范禁止），
+         一旦被 catch 吞掉就表现为「接口永远返回空」。这里绝对不要设。 */
+      x.open('GET', 'proxy?u=' + encodeURIComponent(url) +
+             '&ref=' + encodeURIComponent(ref || '') + '&_=' + Date.now(), false);
+      x.send(null);
+      if (x.status === 200) { PROXY_OK = true; return x.responseText || ''; }
+      return '';
+    } catch (e) {
+      if (window.__dgLog) window.__dgLog('proxy', String(e && e.message));
+      return '';
+    }
+  }
+
+  /* ---------- queue (shared with index.html through localStorage) ---------- */
+  var QK = 'dg_queue';
+  var STK = 'dg_pstate';
+
+  function readJSON(k, d) {
+    try {
+      var v = localStorage.getItem(k);
+      if (!v) return d;
+      var o = JSON.parse(v);
+      return o === null || o === undefined ? d : o;
+    } catch (e) { return d; }
+  }
+  function writeJSON(k, o) {
+    try { localStorage.setItem(k, JSON.stringify(o)); } catch (e) {}
+  }
+
+  var P = readJSON(QK, { list: [], idx: 0, mode: 'LOOP' });
+  if (!P.list) P.list = [];
+
+  var ST = {
+    has: false, playing: false, pos: 0, dur: 0,
+    title: '', artist: '', cover: '', mode: P.mode || 'LOOP', timer: 0
+  };
+  var TIMER_AT = 0;          /* absolute epoch ms, 0 = off */
+  var resolveSeq = 0;
+  var resolveMap = {};       /* id -> {song, onUrl} */
+  var QUALITY = '320k';
+
+  function curSong() { return P.list[P.idx] || null; }
+
+  function dgInfo(s) {
+    var sec = Math.round((Number(s.duration) || 0) / 1000);
+    return {
+      source: s.source, songmid: s.id, id: s.id, rid: s.id, hash: s.id,
+      name: s.title, title: s.title, singer: s.artist, artist: s.artist,
+      interval: sec, contentId: s.id, copyrightId: s.id, songId: s.id,
+      album: s.album || '', albumName: s.album || '', cover: s.cover || '',
+      types: [{ type: QUALITY, size: '0' }],
+      _types: { '128k': { size: '0' }, '320k': { size: '0' }, 'flac': { size: '0' } }
+    };
+  }
+
+  function resolveUrl(song, cb) {
+    if (typeof window.__invoke !== 'function') { cb(''); return; }
+    var id = 'dg' + (++resolveSeq);
+    var done = false;
+    resolveMap[id] = function (url) {
+      if (done) return;
+      done = true;
+      delete resolveMap[id];
+      cb(url || '');
+    };
+    try {
+      window.__invoke(id, song.source, QUALITY, JSON.stringify(dgInfo(song)));
+    } catch (e) { resolveMap[id] && resolveMap[id](''); }
+    setTimeout(function () {
+      if (resolveMap[id]) { delete resolveMap[id]; if (!done) { done = true; cb(''); } }
+    }, 16000);
+  }
+
+  function startSong(song, autoplay) {
+    ST.has = true;
+    ST.title = song.title || '';
+    ST.artist = song.artist || '';
+    ST.cover = song.cover || '';
+    ST.pos = 0;
+    ST.dur = Number(song.duration) || 0;
+    ST.mode = P.mode;
+    writeJSON(STK, { title: ST.title, artist: ST.artist, cover: ST.cover, dur: ST.dur });
+    fetchLyric(song);
+    resolveUrl(song, function (url) {
+      if (!url) {
+        window.DG.log('dg: resolve empty ' + song.source + ' ' + song.title);
+        if (dgToast) dgToast('暂时取不到「' + song.title + '」');
+        ST.playing = false;
+        return;
+      }
+      window.DG.play(url);
+      if (!autoplay) window.DG.pause();
+    });
+  }
+
+  function step(dir) {
+    if (!P.list.length) return;
+    if (P.mode === 'SHUFFLE') {
+      var n = P.list.length;
+      var r = P.idx;
+      if (n > 1) { while (r === P.idx) r = Math.floor(Math.random() * n); }
+      P.idx = r;
+    } else {
+      P.idx = (P.idx + dir + P.list.length) % P.list.length;
+    }
+    writeJSON(QK, P);
+    startSong(curSong(), true);
+  }
+
+  /* ---------- lyrics ---------- */
+  var LYRIC = { key: '', lines: [] };
+
+  function fetchLyric(song) {
+    var key = (song.title || '') + '|' + (song.artist || '');
+    LYRIC.key = key;
+    LYRIC.lines = [];
+    writeJSON('dg_lyric', { key: key, lines: [] });
+    var q = encodeURIComponent(((song.title || '') + ' ' + (song.artist || '')).trim());
+    /* lrclib first (no key, generous limits), netease as fallback */
+    http('https://lrclib.net/api/search?q=' + q, { timeout: 8000 }).then(function (r) {
+      if (!r || !r.body) throw new Error('empty');
+      var arr = JSON.parse(r.body);
+      if (!arr || !arr.length) throw new Error('none');
+      var best = null;
+      for (var i = 0; i < arr.length; i++) {
+        if (arr[i] && arr[i].syncedLyrics) { best = arr[i]; break; }
+      }
+      if (!best) throw new Error('no-sync');
+      return best.syncedLyrics;
+    }).catch(function () {
+      return http('https://music.163.com/api/search/get?s=' + q + '&type=1&limit=1',
+        { timeout: 8000 }).then(function (r) {
+        var j = JSON.parse(r.body);
+        var id = j && j.result && j.result.songs && j.result.songs[0] && j.result.songs[0].id;
+        if (!id) return '';
+        return http('https://music.163.com/api/song/lyric?id=' + id + '&lv=1&kv=1&tv=-1',
+          { timeout: 8000 }).then(function (r2) {
+          var o = JSON.parse(r2.body);
+          return (o && o.lrc && o.lrc.lyric) || '';
+        });
+      });
+    }).then(function (lrc) {
+      if (!lrc || LYRIC.key !== key) return;
+      var out = parseLrc(lrc);
+      LYRIC.lines = out;
+      writeJSON('dg_lyric', { key: key, lines: out });
+    }).catch(function () {});
+  }
+
+  function parseLrc(txt) {
+    var out = [], lines = String(txt).split(/\r?\n/);
+    for (var i = 0; i < lines.length; i++) {
+      var m = /^\[(\d+):(\d+(?:[.:]\d+)?)\](.*)$/.exec(lines[i]);
+      if (!m) continue;
+      var t = (Number(m[1]) * 60 + Number(String(m[2]).replace(':', '.'))) * 1000;
+      var s = m[3].replace(/\[[^\]]*\]/g, '').trim();
+      if (s) out.push([Math.round(t), s]);
+    }
+    out.sort(function (a, b) { return a[0] - b[0]; });
+    return out;
+  }
+
+  /* ---------- favourites (same store index.html uses) ---------- */
+  function readState() { return readJSON('dg_state', {}) || {}; }
+  function writeState(o) { writeJSON('dg_state', o); try { window.DG.store(JSON.stringify(o)); } catch (e) {} }
+
+  var dgToast = null;
+
+  window.DGNative = {
+    http: proxyGet,
+
+    play: function (json) {
+      var s;
+      try { s = JSON.parse(json); } catch (e) { return; }
+      if (!s) return;
+      P.list = [s]; P.idx = 0;
+      writeJSON(QK, P);
+      startSong(s, true);
+    },
+
+    playList: function (json, index) {
+      var arr;
+      try { arr = JSON.parse(json); } catch (e) { return; }
+      if (!arr || !arr.length) return;
+      P.list = arr;
+      P.idx = Math.max(0, Math.min(arr.length - 1, Number(index) || 0));
+      writeJSON(QK, P);
+      startSong(curSong(), true);
+    },
+
+    toggle: function () {
+      if (ST.playing) { window.DG.pause(); ST.playing = false; }
+      else { window.DG.resume(); ST.playing = true; }
+    },
+    next: function () { step(1); },
+    prev: function () { step(-1); },
+    queueSize: function () { return P.list.length; },
+
+    state: function () {
+      if (TIMER_AT > 0) {
+        var left = Math.round((TIMER_AT - Date.now()) / 1000);
+        ST.timer = left > 0 ? left : 0;
+        if (left <= 0) { TIMER_AT = 0; window.DG.setTimer(0, false); }
+      } else {
+        ST.timer = 0;
+      }
+      ST.mode = P.mode;
+      return JSON.stringify(ST);
+    },
+
+    seek: function (ms) { window.DG.seek((Number(ms) || 0) / 1000); ST.pos = Number(ms) || 0; },
+
+    timerSet: function (min) {
+      var m = Number(min) || 0;
+      if (m <= 0) { TIMER_AT = 0; ST.timer = 0; window.DG.setTimer(0, false); return; }
+      TIMER_AT = Date.now() + m * 60000;
+      ST.timer = m * 60;
+      window.DG.setTimer(TIMER_AT, false);
+    },
+
+    cycleMode: function () {
+      P.mode = P.mode === 'LOOP' ? 'SINGLE' : (P.mode === 'SINGLE' ? 'SHUFFLE' : 'LOOP');
+      ST.mode = P.mode;
+      writeJSON(QK, P);
+      return P.mode;
+    },
+
+    lyric: function () {
+      var c = readJSON('dg_lyric', null);
+      if (!c || !c.lines || !c.lines.length) return '{"l":[]}';
+      return JSON.stringify({ l: c.lines });
+    },
+
+    favAll: function (json) {
+      var arr;
+      try { arr = JSON.parse(json); } catch (e) { return 0; }
+      if (!arr || !arr.length) return 0;
+      var st = readState();
+      var fav = st.fav || [];
+      var have = {};
+      for (var i = 0; i < fav.length; i++) {
+        if (fav[i]) have[(fav[i].name || '') + '|' + (fav[i].singer || '')] = 1;
+      }
+      var added = 0;
+      for (var j = 0; j < arr.length; j++) {
+        var s = arr[j];
+        if (!s) continue;
+        var k = (s.title || '') + '|' + (s.artist || '');
+        if (have[k]) continue;
+        have[k] = 1;
+        fav.push({
+          source: s.source, mid: s.id, name: s.title, singer: s.artist,
+          album: s.album || '', pic: s.cover || '', dur: s.duration || 0, at: Date.now()
+        });
+        added++;
+      }
+      st.fav = fav;
+      writeState(st);
+      return added;
+    },
+
+    nav: function (tab) {
+      var map = { HOME: 'home', DISCOVER: 'home', SEARCH: 'search', MINE: 'mine' };
+      location.href = 'index.html?tab=' + (map[tab] || 'home');
+    },
+
+    close: function () {
+      if (history.length > 1) history.back();
+      else location.href = 'index.html';
+    },
+
+    toast: function (m) {
+      if (dgToast) { dgToast(m); return; }
+      try { if (window.appToast) window.appToast(m); } catch (e) {}
+    },
+
+    /* 主界面底部播放条点进完整播放器时用（dg_plist 自己会轮询 LAST） */
+    openPlayer: function () {}
+  };
+
+  /* dg_plist 用 window.DGToast 接管 toast，若没有就用一个浮层兜底 */
+  Object.defineProperty(window, 'DGToast', {
+    configurable: true,
+    set: function (fn) { dgToast = fn; },
+    get: function () { return dgToast; }
+  });
+
+  /* ---------- native -> JS dispatchers ----------
+   * app.js (index.html) installs its own __player / __onUrl. Keep both: the
+   * shim updates the cached state, then forwards to the page handler. */
+  window.__onUrl = function (id, url) {
+    var cb = resolveMap[id];
+    if (cb) { cb(url); return; }
+    if (typeof window.__appOnUrl === 'function') window.__appOnUrl(id, url);
+  };
+
+  window.__player = function (ev) {
+    if (ev) {
+      var k = ev.ev;
+      if (k === 'time') {
+        ST.pos = Math.round((Number(ev.t) || 0) * 1000);
+        if (Number(ev.dur) > 0) ST.dur = Math.round(Number(ev.dur) * 1000);
+      } else if (k === 'playing') { ST.playing = true; }
+      else if (k === 'paused') { ST.playing = false; }
+      else if (k === 'ended') {
+        ST.playing = false;
+        if (P.mode === 'SINGLE') { startSong(curSong(), true); }
+        else { step(1); }
+      } else if (k === 'error') { ST.playing = false; }
+    }
+    if (typeof window.__appPlayer === 'function') window.__appPlayer(ev);
+  };
 })();

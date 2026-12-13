@@ -16,6 +16,11 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <math.h>
+#import <sys/socket.h>
+#import <netinet/in.h>
+#import <arpa/inet.h>
+#import <unistd.h>
+#import <errno.h>
 
 /* Encode any NSString as a safe JS string literal (including quotes). */
 static NSString *DGJSQuote(NSString *s) {
@@ -45,6 +50,249 @@ static NSString *DGRefererForURL(NSURL *url) {
 static NSString *DGMediaUA(void) {
     return @"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 }
+
+#pragma mark - Loopback HTTP server + synchronous proxy
+
+/* The APK's assets/dg_plist.html (榜单 / 歌单) talks to its native side through
+ * a *synchronous* @JavascriptInterface call:  DGNative.http(url, referer) -> body.
+ * WKWebView has no blocking JS->native channel, so we serve the whole web root
+ * over http://127.0.0.1:PORT and answer /proxy there. shim.js then uses a
+ * synchronous XMLHttpRequest against that same origin (no CORS, no async gap).
+ */
+
+static NSString *DGMimeFor(NSString *path) {
+    NSString *e = path.pathExtension.lowercaseString;
+    if ([e isEqualToString:@"html"] || [e isEqualToString:@"htm"]) return @"text/html; charset=utf-8";
+    if ([e isEqualToString:@"js"]) return @"application/javascript; charset=utf-8";
+    if ([e isEqualToString:@"css"]) return @"text/css; charset=utf-8";
+    if ([e isEqualToString:@"json"]) return @"application/json; charset=utf-8";
+    if ([e isEqualToString:@"png"]) return @"image/png";
+    if ([e isEqualToString:@"jpg"] || [e isEqualToString:@"jpeg"]) return @"image/jpeg";
+    if ([e isEqualToString:@"svg"]) return @"image/svg+xml";
+    if ([e isEqualToString:@"woff2"]) return @"font/woff2";
+    return @"application/octet-stream";
+}
+
+@interface DGHttpServer : NSObject
+@property (nonatomic, readonly) NSInteger port;
++ (instancetype)shared;
+- (BOOL)start;
+- (void)serve:(int)fd;
+- (void)send:(int)fd status:(NSString *)status type:(NSString *)type body:(NSData *)body;
+- (void)handleProxy:(int)fd query:(NSString *)query;
+- (NSString *)decode:(NSData *)data contentType:(NSString *)ct;
+@end
+
+@implementation DGHttpServer {
+    int _fd;
+    NSInteger _port;
+    BOOL _running;
+}
+
++ (instancetype)shared {
+    static DGHttpServer *s = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ s = [[DGHttpServer alloc] init]; });
+    return s;
+}
+
+- (NSInteger)port { return _port; }
+
+- (BOOL)start {
+    if (_running) return YES;
+    _fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (_fd < 0) return NO;
+    int on = 1;
+    setsockopt(_fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = 0;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(_fd, (struct sockaddr *)&a, sizeof(a)) != 0) {
+        NSLog(@"[DG] bind failed errno=%d", errno);
+        close(_fd); _fd = -1; return NO;
+    }
+    if (listen(_fd, 64) != 0) { close(_fd); _fd = -1; return NO; }
+
+    struct sockaddr_in got;
+    socklen_t gl = sizeof(got);
+    if (getsockname(_fd, (struct sockaddr *)&got, &gl) != 0) { close(_fd); _fd = -1; return NO; }
+    _port = (NSInteger)ntohs(got.sin_port);
+    _running = YES;
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        while (self->_running) {
+            struct sockaddr_in cli;
+            socklen_t cl = sizeof(cli);
+            int c = accept(self->_fd, (struct sockaddr *)&cli, &cl);
+            if (c < 0) { if (errno == EINTR) continue; break; }
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                [self serve:c];
+            });
+        }
+    });
+    NSLog(@"[DG] local http server 127.0.0.1:%ld", (long)_port);
+    return YES;
+}
+
+- (void)send:(int)fd status:(NSString *)status type:(NSString *)type body:(NSData *)body {
+    NSMutableString *h = [NSMutableString string];
+    [h appendFormat:@"HTTP/1.1 %@\r\n", status];
+    [h appendFormat:@"Content-Type: %@\r\n", type];
+    [h appendFormat:@"Content-Length: %lu\r\n", (unsigned long)body.length];
+    [h appendString:@"Access-Control-Allow-Origin: *\r\n"];
+    [h appendString:@"Cache-Control: no-cache\r\n"];
+    [h appendString:@"Connection: close\r\n\r\n"];
+    NSMutableData *out = [[h dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
+    [out appendData:body];
+    const uint8_t *p = out.bytes;
+    size_t left = out.length;
+    while (left > 0) {
+        ssize_t w = write(fd, p, left);
+        if (w <= 0) break;
+        p += w; left -= (size_t)w;
+    }
+}
+
+- (void)serve:(int)fd {
+    @autoreleasepool {
+        struct timeval tv;
+        tv.tv_sec = 20; tv.tv_usec = 0;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+        NSMutableData *req = [NSMutableData data];
+        char buf[8192];
+        while (req.length < 65536) {
+            ssize_t n = recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            [req appendBytes:buf length:(NSUInteger)n];
+            NSString *t = [[NSString alloc] initWithData:req encoding:NSUTF8StringEncoding];
+            if (t && [t containsString:@"\r\n\r\n"]) break;
+        }
+        NSString *head = [[NSString alloc] initWithData:req encoding:NSUTF8StringEncoding];
+        if (!head.length) { close(fd); return; }
+        NSString *line = [head componentsSeparatedByString:@"\r\n"].firstObject;
+        NSArray *parts = [line componentsSeparatedByString:@" "];
+        NSString *target = (parts.count >= 2) ? parts[1] : @"/";
+
+        NSRange qr = [target rangeOfString:@"?"];
+        NSString *path = target;
+        NSString *query = @"";
+        if (qr.location != NSNotFound) {
+            path = [target substringToIndex:qr.location];
+            query = [target substringFromIndex:qr.location + 1];
+        }
+
+        if ([path isEqualToString:@"/proxy"]) {
+            [self handleProxy:fd query:query];
+            close(fd);
+            return;
+        }
+
+        if (path.length == 0 || [path isEqualToString:@"/"]) path = @"/index.html";
+        NSString *rel = [path hasPrefix:@"/"] ? [path substringFromIndex:1] : path;
+        rel = [rel stringByRemovingPercentEncoding] ?: rel;
+        if ([rel containsString:@".."]) rel = @"__forbidden__";
+
+        NSString *root = [[[NSBundle mainBundle] bundleURL] URLByAppendingPathComponent:@"web"].path;
+        NSString *file = [root stringByAppendingPathComponent:rel];
+        NSData *body = [NSData dataWithContentsOfFile:file];
+        if (body.length) {
+            [self send:fd status:@"200 OK" type:DGMimeFor(file) body:body];
+        } else {
+            [self send:fd status:@"404 Not Found" type:@"text/plain; charset=utf-8"
+                   body:[@"not found" dataUsingEncoding:NSUTF8StringEncoding]];
+        }
+        close(fd);
+    }
+}
+
+static NSString *DGQueryValue(NSString *query, NSString *key) {
+    NSArray *kv = [query componentsSeparatedByString:@"&"];
+    for (NSString *p in kv) {
+        NSRange eq = [p rangeOfString:@"="];
+        if (eq.location == NSNotFound) continue;
+        NSString *k = [p substringToIndex:eq.location];
+        if (![k isEqualToString:key]) continue;
+        NSString *v = [p substringFromIndex:eq.location + 1];
+        return [v stringByRemovingPercentEncoding] ?: v;
+    }
+    return @"";
+}
+
+- (NSString *)decode:(NSData *)data contentType:(NSString *)ct {
+    NSStringEncoding enc = NSUTF8StringEncoding;
+    NSString *low = ct.lowercaseString;
+    if ([low containsString:@"gbk"] || [low containsString:@"gb2312"] || [low containsString:@"gb18030"]) {
+        enc = CFStringConvertEncodingToNSStringEncoding(kCFStringEncodingGB_18030_2000);
+    }
+    NSString *s = [[NSString alloc] initWithData:data encoding:enc];
+    if (!s) s = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!s) s = [[NSString alloc] initWithData:data
+                                      encoding:CFStringConvertEncodingToNSStringEncoding(kCFStringEncodingGB_18030_2000)];
+    return s ?: @"";
+}
+
+/* Blocking GET. Runs on the server's per-connection thread, never on main. */
+- (void)handleProxy:(int)fd query:(NSString *)query {
+    NSString *us = DGQueryValue(query, @"u");
+    NSString *ref = DGQueryValue(query, @"ref");
+    if (!us.length) {
+        [self send:fd status:@"400 Bad Request" type:@"text/plain; charset=utf-8"
+               body:[@"no url" dataUsingEncoding:NSUTF8StringEncoding]];
+        return;
+    }
+    NSURL *url = [NSURL URLWithString:us];
+    if (!url || !url.scheme) {
+        [self send:fd status:@"400 Bad Request" type:@"text/plain; charset=utf-8"
+               body:[@"bad url" dataUsingEncoding:NSUTF8StringEncoding]];
+        return;
+    }
+
+    NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:url];
+    r.timeoutInterval = 15;
+    r.HTTPMethod = @"GET";
+    /* Mobile UA: kugou/kuwo serve HTML to desktop UA, and several JSON APIs
+       only answer the mobile variant. */
+    [r setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 13_5 like Mac OS X) "
+                 @"AppleWebKit/605.1.15 (KHTML, like Gecko) Version/13.1 Mobile/15E148 Safari/604.1"
+      forHTTPHeaderField:@"User-Agent"];
+    [r setValue:@"*/*" forHTTPHeaderField:@"Accept"];
+    if (ref.length) [r setValue:ref forHTTPHeaderField:@"Referer"];
+
+    __block NSData *out = nil;
+    __block NSString *ctype = @"";
+    __block NSInteger code = 0;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+
+    NSURLSessionDataTask *t = [[NSURLSession sharedSession] dataTaskWithRequest:r
+        completionHandler:^(NSData *d, NSURLResponse *resp, NSError *err) {
+        out = d;
+        if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
+            NSHTTPURLResponse *h = (NSHTTPURLResponse *)resp;
+            code = h.statusCode;
+            ctype = h.allHeaderFields[@"Content-Type"] ?: @"";
+        }
+        dispatch_semaphore_signal(sem);
+    }];
+    [t resume];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(18 * NSEC_PER_SEC)));
+
+    if (!out) {
+        [self send:fd status:@"502 Bad Gateway" type:@"text/plain; charset=utf-8"
+               body:[@"proxy failed" dataUsingEncoding:NSUTF8StringEncoding]];
+        return;
+    }
+    NSString *s = [self decode:out ctype:ctype];
+    [self send:fd status:(code >= 400 ? [NSString stringWithFormat:@"%ld proxy", (long)code] : @"200 OK")
+           type:@"text/plain; charset=utf-8"
+           body:[s dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data]];
+}
+
+@end
 
 #pragma mark - Downloader with progress
 
@@ -169,8 +417,20 @@ static NSString *DGMediaUA(void) {
         NSLog(@"[DG] ERROR: web/index.html missing at %@", index.path);
         return;
     }
-    [wv loadFileURL:index allowingReadAccessToURL:bundle];
-    NSLog(@"[DG] loading %@", index.path);
+
+    /* Serve over http://127.0.0.1:PORT so dg_plist.html can use a synchronous
+       XHR to /proxy (file:// would be cross-origin and async-only). */
+    DGHttpServer *srv = [DGHttpServer shared];
+    BOOL ok = [srv start];
+    NSLog(@"[DG] server ok=%d port=%ld", (int)ok, (long)srv.port);
+    if (ok) {
+        NSString *u = [NSString stringWithFormat:@"http://127.0.0.1:%ld/index.html", (long)srv.port];
+        [wv loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:u]]];
+        NSLog(@"[DG] loading %@", u);
+    } else {
+        [wv loadFileURL:index allowingReadAccessToURL:bundle];
+        NSLog(@"[DG] fallback to file:// (proxy unavailable)");
+    }
 }
 
 - (void)dealloc {
