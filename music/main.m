@@ -286,7 +286,7 @@ static NSString *DGQueryValue(NSString *query, NSString *key) {
                body:[@"proxy failed" dataUsingEncoding:NSUTF8StringEncoding]];
         return;
     }
-    NSString *s = [self decode:out ctype:ctype];
+    NSString *s = [self decode:out contentType:ctype];
     [self send:fd status:(code >= 400 ? [NSString stringWithFormat:@"%ld proxy", (long)code] : @"200 OK")
            type:@"text/plain; charset=utf-8"
            body:[s dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data]];
