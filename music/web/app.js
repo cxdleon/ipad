@@ -202,6 +202,69 @@
       toast('本曲已结束，定时停止');
       return;
     }
+    /* ---- native queue advance (background / lock-screen playback) ----
+       While the app is backgrounded the page's JS is frozen, so the native
+       host advances the queue itself and reports what it switched to. */
+    if (k === 'resolving') {
+      if (typeof ev.idx === 'number' && ev.idx >= 0 && ev.idx < S.queue.length) {
+        S.qi = ev.idx;
+        S.current = S.queue[ev.idx];
+        updateMini(); updateFull();
+        status('正在解析：' + (S.current ? S.current.name : (ev.title || '')) + ' …');
+      }
+      return;
+    }
+    if (k === 'track') {
+      NAT.on = nativeTransport();
+      NAT.t = 0; NAT.dur = 0; NAT.ready = false;
+      if (typeof ev.idx === 'number' && ev.idx >= 0 && ev.idx < S.queue.length) {
+        S.qi = ev.idx;
+        S.current = S.queue[ev.idx];
+      } else if (ev.title) {
+        S.current = {
+          source: '', mid: '', name: ev.title, singer: ev.artist || '',
+          album: '', pic: ev.cover || '', dur: Math.round((Number(ev.durMs) || 0) / 1000)
+        };
+      }
+      S.playing = true;
+      if (S.current) {
+        loadLyrics(S.current);
+        addRecent(S.current);
+        status('正在播放：' + S.current.name);
+      }
+      renderTimer(); updateMini(); updateFull(); paintProgress();
+      return;
+    }
+    if (k === 'sync') {
+      NAT.on = nativeTransport();
+      if (typeof ev.idx === 'number' && ev.idx >= 0 && ev.idx < S.queue.length) {
+        S.qi = ev.idx;
+        S.current = S.queue[ev.idx];
+      } else if (ev.has && ev.title) {
+        S.current = {
+          source: '', mid: '', name: ev.title, singer: ev.artist || '',
+          album: '', pic: ev.cover || '', dur: Math.round((Number(ev.durMs) || 0) / 1000)
+        };
+      }
+      if (ev.has) {
+        NAT.t = Number(ev.pos) || 0;
+        if (Number(ev.durMs) > 0) NAT.dur = Number(ev.durMs) / 1000;
+        S.playing = !!ev.playing;
+        if (Number(ev.timer) > 0) {
+          S.timerUntil = Date.now() + Number(ev.timer) * 1000;
+          S.timerEndOfTrack = false;
+        } else if (ev.endstop) {
+          S.timerUntil = 0;
+          S.timerEndOfTrack = true;
+        } else {
+          S.timerUntil = 0;
+          S.timerEndOfTrack = false;
+        }
+        if (ev.title && S.current) loadLyrics(S.current);
+      }
+      renderTimer(); updateMini(); updateFull(); paintProgress();
+      return;
+    }
     if (!NAT.on) return;
 
     if (k === 'time') {
@@ -399,6 +462,7 @@
     var sel = $('setMode');
     if (sel) sel.value = m;
     saveState();
+    syncQueue();
     renderOrderSeg();
     updateFull();
     toast(MODE_TEXT[m]);
@@ -868,6 +932,16 @@
 
   /* ================= player ================= */
 
+  /* Mirror the queue into the native host so it can auto-advance while the
+     app is backgrounded / screen locked (WKWebView JS is suspended then). */
+  function syncQueue() {
+    try {
+      if (window.DG && typeof window.DG.setQueue === 'function') {
+        window.DG.setQueue(S.queue || [], S.qi, S.mode);
+      }
+    } catch (e) {}
+  }
+
   function setQueue(list, startIndex, label) {
     S.queue = list.slice();
     playAt(startIndex || 0);
@@ -887,6 +961,7 @@
       toast('取链引擎初始化失败'); return;
     }
     S.current = s;
+    syncQueue();
     updateMini();
     updateFull();
     var id = 'u' + (++S.seq);
@@ -945,6 +1020,7 @@
       window.__dgLog('fallback', 'switch -> ' + best.source + ' | ' + best.name + ' | ' + best.mid);
       toast('已切到' + (SRC_NAME[best.source] || best.source) + '播放');
       fbDepth++;
+      if (S.qi >= 0 && S.qi < S.queue.length) S.queue[S.qi] = best;
       playSong(best);
     }).catch(function (e) {
       window.__dgLog('fallback', 'search failed ' + ((e && e.message) || ''));
@@ -1517,7 +1593,7 @@
     showSheet(s.name, [
       { label: '▶ 立即播放', fn: function () { playOne([s], 0); } },
       { label: '♫ 加入播放列表', fn: function () {
-          S.queue.push(JSON.parse(JSON.stringify(s))); renderQueue(); toast('已加入播放列表');
+          S.queue.push(JSON.parse(JSON.stringify(s))); syncQueue(); renderQueue(); toast('已加入播放列表');
       } },
       { label: (isFav(s) ? '♥ 取消收藏' : '♡ 收藏'), fn: function () { toggleFav(s); } },
       { label: '＋ 加入歌单', fn: function () { addToPlaylist(s); } },
@@ -1596,7 +1672,7 @@
     S.quality = this.value; saveState(); updateFull(); toast('默认音质 ' + this.value);
   });
   $('setMode').addEventListener('change', function () {
-    S.mode = this.value; saveState(); renderOrderSeg(); updateFull();
+    S.mode = this.value; saveState(); syncQueue(); renderOrderSeg(); updateFull();
     toast(this.options[this.selectedIndex].text);
   });
 

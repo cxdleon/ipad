@@ -125,6 +125,15 @@
     setTimer: function (until, endstop) {
       post({ op: 'settimer', until: Number(until) || 0, endstop: !!endstop });
     },
+    /* Hand the playback queue to the native layer. While the app is in the
+       background / screen locked, WKWebView's JS is suspended, so the native
+       AVPlayer advances the queue itself (resolving URLs via JSContext). */
+    setQueue: function (list, idx, mode) {
+      try {
+        post({ op: 'queue', list: JSON.stringify(list || []),
+               idx: Number(idx) || 0, mode: String(mode || 'LOOP') });
+      } catch (e) {}
+    },
     log: function (msg) { post({ op: 'log', msg: String(msg).slice(0, 400) }); }
   };
 
@@ -226,7 +235,8 @@
     ST.dur = Number(song.duration) || 0;
     ST.mode = P.mode;
     writeJSON(STK, { title: ST.title, artist: ST.artist, cover: ST.cover, dur: ST.dur });
-    fetchLyric(song);
+    try { if (window.DG && window.DG.setQueue) window.DG.setQueue(P.list, P.idx, P.mode); } catch (e) {}
+    try { fetchLyric(song); } catch (e) {}
     resolveUrl(song, function (url) {
       if (!url) {
         window.DG.log('dg: resolve empty ' + song.source + ' ' + song.title);
@@ -255,6 +265,22 @@
 
   /* ---------- lyrics ---------- */
   var LYRIC = { key: '', lines: [] };
+
+  /* Same-origin fetch through the loopback proxy (avoids CORS on lrclib /
+     music.163.com and works in the desktop preview harness too). */
+  function http(url, opts) {
+    opts = opts || {};
+    var hdr = opts.headers || {};
+    var ref = hdr.Referer || hdr.referer || '';
+    var u = 'proxy?u=' + encodeURIComponent(String(url)) +
+            '&ref=' + encodeURIComponent(String(ref)) + '&_=' + Date.now();
+    return fetch(u).then(function (r) {
+      return r.text().then(function (t) {
+        if (!r.ok) throw new Error('http ' + r.status);
+        return { status: r.status, body: t };
+      });
+    });
+  }
 
   function fetchLyric(song) {
     var key = (song.title || '') + '|' + (song.artist || '');
@@ -368,6 +394,7 @@
       P.mode = P.mode === 'LOOP' ? 'SINGLE' : (P.mode === 'SINGLE' ? 'SHUFFLE' : 'LOOP');
       ST.mode = P.mode;
       writeJSON(QK, P);
+      try { if (window.DG && window.DG.setQueue) window.DG.setQueue(P.list, P.idx, P.mode); } catch (e) {}
       return P.mode;
     },
 
@@ -440,6 +467,16 @@
     if (typeof window.__appOnUrl === 'function') window.__appOnUrl(id, url);
   };
 
+  /* 只有榜单/歌单页（dg_plist.html）用 shim 里的队列 P / 状态 ST；
+     index.html 有自己的队列与状态，不能被这里的 localStorage 写入干扰。 */
+  function isPlistPage() {
+    try {
+      if (window.__dgPlistPage) return true;
+      if (/dg_plist\.html/.test(String(location.pathname || ''))) return true;
+      return !!document.getElementById('pbHit');
+    } catch (e) { return false; }
+  }
+
   window.__player = function (ev) {
     if (ev) {
       var k = ev.ev;
@@ -450,8 +487,61 @@
       else if (k === 'paused') { ST.playing = false; }
       else if (k === 'ended') {
         ST.playing = false;
-        if (P.mode === 'SINGLE') { startSong(curSong(), true); }
-        else { step(1); }
+        /* 原生有队列时会自己续播下一首，不再发 ended；这里只是兜底
+           （没有队列 / 原生取链失败时，前台由页面再试一次）。 */
+        if (isPlistPage()) {
+          if (P.mode === 'SINGLE') { startSong(curSong(), true); }
+          else { step(1); }
+        }
+      } else if (k === 'track' && isPlistPage()) {
+        if (typeof ev.idx === 'number' && ev.idx >= 0 && ev.idx < P.list.length) P.idx = ev.idx;
+        ST.has = true;
+        ST.playing = true;
+        ST.title = ev.title || '';
+        ST.artist = ev.artist || '';
+        ST.cover = ev.cover || '';
+        ST.pos = 0;
+        if (Number(ev.durMs) > 0) ST.dur = Number(ev.durMs);
+        ST.mode = P.mode;
+        writeJSON(QK, P);
+        writeJSON(STK, { title: ST.title, artist: ST.artist, cover: ST.cover, dur: ST.dur });
+        var ts = P.list[P.idx];
+        if (ts) { try { fetchLyric(ts); } catch (e) {} }
+      } else if (k === 'resolving' && isPlistPage()) {
+        if (typeof ev.idx === 'number' && ev.idx >= 0 && ev.idx < P.list.length) {
+          P.idx = ev.idx;
+          var rs = P.list[ev.idx];
+          ST.title = (rs && rs.title) || ev.title || ST.title;
+          ST.artist = (rs && rs.artist) || ev.artist || '';
+          ST.cover = (rs && rs.cover) || '';
+          ST.pos = 0;
+          writeJSON(QK, P);
+          writeJSON(STK, { title: ST.title, artist: ST.artist, cover: ST.cover, dur: ST.dur });
+        }
+      } else if (k === 'sync' && isPlistPage()) {
+        try {
+          var arr = JSON.parse(ev.list || '[]');
+          if (arr && arr.length) P.list = arr;
+        } catch (e) {}
+        if (typeof ev.idx === 'number') P.idx = ev.idx;
+        if (ev.mode) P.mode = ev.mode;
+        ST.has = !!ev.has;
+        if (ev.has) {
+          var prevTitle = ST.title;
+          ST.title = ev.title || '';
+          ST.artist = ev.artist || '';
+          ST.cover = ev.cover || '';
+          ST.dur = Number(ev.durMs) || 0;
+          ST.pos = Math.round((Number(ev.pos) || 0) * 1000);
+          ST.playing = !!ev.playing;
+          ST.mode = P.mode;
+          TIMER_AT = Number(ev.timer) > 0 ? (Date.now() + Number(ev.timer) * 1000) : 0;
+          ST.timer = Number(ev.timer) || 0;
+          writeJSON(QK, P);
+          writeJSON(STK, { title: ST.title, artist: ST.artist, cover: ST.cover, dur: ST.dur });
+          var cs = P.list[P.idx];
+          if (cs && (cs.title !== prevTitle || !LYRIC.lines.length)) { try { fetchLyric(cs); } catch (e) {} }
+        }
       } else if (k === 'error') { ST.playing = false; }
     }
     if (typeof window.__appPlayer === 'function') window.__appPlayer(ev);

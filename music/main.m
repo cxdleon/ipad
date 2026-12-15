@@ -14,6 +14,9 @@
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
 #import <AVFoundation/AVFoundation.h>
+#import <JavaScriptCore/JavaScriptCore.h>
+#import <MediaPlayer/MediaPlayer.h>
+#import <CommonCrypto/CommonDigest.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <math.h>
 #import <sys/socket.h>
@@ -21,6 +24,7 @@
 #import <arpa/inet.h>
 #import <unistd.h>
 #import <errno.h>
+#import <stdlib.h>
 
 /* Encode any NSString as a safe JS string literal (including quotes). */
 static NSString *DGJSQuote(NSString *s) {
@@ -294,6 +298,245 @@ static NSString *DGQueryValue(NSString *query, NSString *key) {
 
 @end
 
+#pragma mark - Native URL resolver (JavaScriptCore)
+
+/* Background playback problem:
+ * when the screen locks / app goes to background, iOS suspends the WKWebView
+ * web-content process, so the page's `ended` handler never runs and the next
+ * track is never resolved. AVPlayer itself keeps playing (audio background
+ * mode + AVAudioSessionCategoryPlayback), so the queue has to advance in the
+ * app process. plugin.js only needs Promise/Date/JSON (no DOM), so we run the
+ * very same engine.js + plugin.js inside an in-process JSContext and give it
+ * a *synchronous* AndroidBridge.http backed by NSURLSession. That makes
+ * window.__invoke() complete synchronously (promise chains drain inside
+ * evaluateScript) and lets native resolve the next song's URL with no page
+ * involved. */
+
+static NSString *DGMD5Hex(NSString *s) {
+    NSData *d = [(s ?: @"") dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+    unsigned char out[CC_MD5_DIGEST_LENGTH];
+    CC_MD5(d.bytes, (CC_LONG)d.length, out);
+    NSMutableString *m = [NSMutableString stringWithCapacity:32];
+    for (int i = 0; i < CC_MD5_DIGEST_LENGTH; i++) [m appendFormat:@"%02x", out[i]];
+    return m;
+}
+
+@interface DGResolver : NSObject
++ (instancetype)shared;
+- (BOOL)loadLocked;
+- (void)noteResult:(NSString *)cid url:(NSString *)url;
+- (NSDictionary *)syncHTTP:(NSString *)us optsJson:(NSString *)optsJson;
+- (void)resolveSource:(NSString *)source
+              quality:(NSString *)quality
+             infoJson:(NSString *)infoJson
+           completion:(void (^)(NSString *url))completion;
+@end
+
+@implementation DGResolver {
+    dispatch_queue_t _q;
+    JSContext *_ctx;
+    BOOL _triedLoad;
+    NSTimeInterval _deadline;
+    NSString *_expectId;
+    NSString *_resultUrl;
+    NSInteger _seq;
+}
+
++ (instancetype)shared {
+    static DGResolver *s = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ s = [[DGResolver alloc] init]; });
+    return s;
+}
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        _q = dispatch_queue_create("com.dongge.resolver", DISPATCH_QUEUE_SERIAL);
+        _seq = 0;
+    }
+    return self;
+}
+
+- (BOOL)loadLocked {
+    if (_triedLoad) return _ctx != nil;
+    _triedLoad = YES;
+    NSString *root = [[[NSBundle mainBundle] bundleURL] URLByAppendingPathComponent:@"web"].path;
+    NSString *eng = [NSString stringWithContentsOfFile:[root stringByAppendingPathComponent:@"engine.js"]
+                                              encoding:NSUTF8StringEncoding error:NULL];
+    NSString *plg = [NSString stringWithContentsOfFile:[root stringByAppendingPathComponent:@"plugin.js"]
+                                              encoding:NSUTF8StringEncoding error:NULL];
+    if (!eng.length || !plg.length) {
+        NSLog(@"[DG][jsc] engine.js / plugin.js missing in bundle");
+        return NO;
+    }
+
+    JSContext *ctx = [[JSContext alloc] init];
+    ctx.exceptionHandler = ^(JSContext *c, JSValue *e) {
+        NSLog(@"[DG][jsc] exception: %@", [e toString]);
+    };
+
+    /* Minimal browser-ish globals. plugin.js only needs window/globalThis,
+       Promise, Uint8Array and AndroidBridge; engine.js adds setTimeout (used
+       only for request timeouts) and crypto.getRandomValues. */
+    NSString *pre =
+        @"var window = globalThis;"
+        @"window.globalThis = globalThis;"
+        @"if (!window.crypto) { window.crypto = { getRandomValues: function(a){"
+        @"  for (var i = 0; i < a.length; i++) a[i] = Math.floor(Math.random() * 256); return a; } }; }"
+        @"window.addEventListener = function(){};"
+        @"window.removeEventListener = function(){};"
+        @"function setTimeout(fn, ms){ return 0; }"
+        @"function clearTimeout(id){}"
+        @"function setInterval(fn, ms){ return 0; }"
+        @"function clearInterval(id){}"
+        @"window.AndroidBridge = {"
+        @"  http: function(id, url, opts){"
+        @"    var r = __dgHttp(String(url), String(opts || '{}'));"
+        @"    window.__resp(id, !!r.ok, r.status || 0, r.headers || '{}', r.body == null ? '' : String(r.body));"
+        @"  },"
+        @"  md5: function(s){ return String(__dgMd5(String(s))); },"
+        @"  onInited: function(){}, onAlert: function(){}, onLoaded: function(){},"
+        @"  onResult: function(cid, url){ __dgOnResult(String(cid), url == null ? '' : String(url)); }"
+        @"};";
+    [ctx evaluateScript:pre];
+
+    __weak DGResolver *ws = self;
+    ctx[@"__dgHttp"] = ^JSValue *(NSString *url, NSString *optsJson) {
+        JSContext *cur = [JSContext currentContext];
+        DGResolver *ss = ws;
+        if (!ss) return [JSValue valueWithUndefinedInContext:cur];
+        NSDictionary *r = [ss syncHTTP:url optsJson:optsJson];
+        return cur ? [JSValue valueWithObject:r inContext:cur]
+                   : [JSValue valueWithUndefinedInContext:cur];
+    };
+    ctx[@"__dgMd5"] = ^NSString *(NSString *s) { return DGMD5Hex(s ?: @""); };
+    ctx[@"__dgOnResult"] = ^(id cid, id url) {
+        [ws noteResult:(cid ? [NSString stringWithFormat:@"%@", cid] : @"")
+                   url:(url ? [NSString stringWithFormat:@"%@", url] : @"")];
+    };
+
+    [ctx evaluateScript:eng];
+    [ctx evaluateScript:plg];
+    _ctx = ctx;
+    JSValue *t = [ctx evaluateScript:@"typeof window.__invoke"];
+    NSLog(@"[DG][jsc] resolver loaded (__invoke=%@)", [t toString]);
+    return YES;
+}
+
+/* Called from JS synchronously (same thread = resolver queue). */
+- (void)noteResult:(NSString *)cid url:(NSString *)url {
+    if (_expectId && [cid isEqualToString:_expectId]) {
+        _resultUrl = url ?: @"";
+    }
+}
+
+/* Synchronous GET/POST used by the JSContext bridge. Runs on the resolver
+   queue, never on main. Mirrors the header/body handling of handleHTTP: so
+   plugin.js behaves identically to when it runs inside the page. */
+- (NSDictionary *)syncHTTP:(NSString *)us optsJson:(NSString *)optsJson {
+    NSDictionary *fail = @{@"ok": @NO, @"status": @0, @"headers": @"{}", @"body": @""};
+    if (!us.length) return fail;
+    if (_deadline > 0 && [[NSDate date] timeIntervalSince1970] > _deadline) return fail;
+
+    NSDictionary *opts = @{};
+    if (optsJson.length) {
+        NSData *od = [optsJson dataUsingEncoding:NSUTF8StringEncoding];
+        id parsed = [NSJSONSerialization JSONObjectWithData:od options:0 error:NULL];
+        if ([parsed isKindOfClass:[NSDictionary class]]) opts = parsed;
+    }
+    NSURL *url = [NSURL URLWithString:us];
+    if (!url || !url.scheme) return fail;
+
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    double tmo = [opts[@"timeout"] doubleValue] / 1000.0;
+    if (tmo <= 0 || tmo > 8) tmo = 8;
+    req.timeoutInterval = tmo;
+    req.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+
+    NSString *method = opts[@"method"];
+    req.HTTPMethod = ([method isKindOfClass:[NSString class]] && [method length])
+        ? [method uppercaseString] : @"GET";
+
+    NSDictionary *headers = opts[@"headers"];
+    if ([headers isKindOfClass:[NSDictionary class]]) {
+        for (NSString *k in headers) {
+            id v = headers[k];
+            if ([k isKindOfClass:[NSString class]] && v) {
+                [req setValue:[NSString stringWithFormat:@"%@", v] forHTTPHeaderField:k];
+            }
+        }
+    }
+    if (![req valueForHTTPHeaderField:@"User-Agent"]) {
+        [req setValue:DGMediaUA() forHTTPHeaderField:@"User-Agent"];
+    }
+    if (![req valueForHTTPHeaderField:@"Accept"]) {
+        [req setValue:@"*/*" forHTTPHeaderField:@"Accept"];
+    }
+    id bodyObj = opts[@"body"];
+    if ([bodyObj isKindOfClass:[NSString class]]) {
+        req.HTTPBody = [(NSString *)bodyObj dataUsingEncoding:NSUTF8StringEncoding];
+    } else if ([bodyObj isKindOfClass:[NSDictionary class]] || [bodyObj isKindOfClass:[NSArray class]]) {
+        req.HTTPBody = [NSJSONSerialization dataWithJSONObject:bodyObj options:0 error:NULL];
+    }
+
+    __block NSData *out = nil;
+    __block NSString *ctype = @"";
+    __block NSInteger code = 0;
+    __block NSString *hdrJson = @"{}";
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req
+        completionHandler:^(NSData *d, NSURLResponse *resp, NSError *err) {
+            out = d;
+            if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
+                NSHTTPURLResponse *h = (NSHTTPURLResponse *)resp;
+                code = h.statusCode;
+                id ct = h.allHeaderFields[@"Content-Type"] ?: h.allHeaderFields[@"content-type"];
+                ctype = [ct isKindOfClass:[NSString class]] ? ct : @"";
+                NSMutableDictionary *hh = [NSMutableDictionary dictionary];
+                for (id k in h.allHeaderFields) {
+                    hh[[k description]] = [h.allHeaderFields[k] description];
+                }
+                NSData *hd = [NSJSONSerialization dataWithJSONObject:hh options:0 error:NULL];
+                if (hd) hdrJson = [[NSString alloc] initWithData:hd encoding:NSUTF8StringEncoding] ?: @"{}";
+            }
+            dispatch_semaphore_signal(sem);
+        }];
+    [task resume];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)((tmo + 2.0) * NSEC_PER_SEC)));
+    if (!out) return fail;
+    NSString *body = [[DGHttpServer shared] decode:out contentType:ctype] ?: @"";
+    return @{@"ok": @YES, @"status": @(code), @"headers": hdrJson, @"body": body};
+}
+
+- (void)resolveSource:(NSString *)source
+              quality:(NSString *)quality
+             infoJson:(NSString *)infoJson
+           completion:(void (^)(NSString *))completion {
+    dispatch_async(_q, ^{
+        NSString *url = @"";
+        if ([self loadLocked]) {
+            self->_deadline = [[NSDate date] timeIntervalSince1970] + 25.0;
+            self->_seq += 1;
+            NSString *cid = [NSString stringWithFormat:@"nr%ld", (long)self->_seq];
+            self->_expectId = cid;
+            self->_resultUrl = @"";
+            /* Same call the page makes: window.__invoke(callId, source, quality, infoJson) */
+            NSString *js = [NSString stringWithFormat:@"window.__invoke(%@, %@, %@, JSON.parse(%@));",
+                            DGJSQuote(cid), DGJSQuote(source ?: @""),
+                            DGJSQuote(quality ?: @"320k"), DGJSQuote(infoJson ?: @"{}")];
+            [self->_ctx evaluateScript:js];
+            url = self->_resultUrl ?: @"";
+            self->_deadline = 0;
+            self->_expectId = nil;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) completion(url);
+        });
+    });
+}
+
+@end
+
 #pragma mark - Downloader with progress
 
 @interface DGDownloader : NSObject <NSURLSessionDownloadDelegate>
@@ -340,6 +583,44 @@ static NSString *DGQueryValue(NSString *query, NSString *key) {
 
 @end
 
+#pragma mark - Song dict helpers
+
+/* Two UIs feed the queue with slightly different field names:
+   app.js      -> { source, mid, name, singer, album, pic, dur(sec) }
+   dg_plist.js -> { source, id, title, artist, album, cover, duration(ms) } */
+static NSString *DGSongStr(NSDictionary *s, NSString *k1, NSString *k2) {
+    if (![s isKindOfClass:[NSDictionary class]]) return @"";
+    id v = k1 ? s[k1] : nil;
+    if (!v && k2) v = s[k2];
+    if ([v isKindOfClass:[NSString class]]) return v;
+    if ([v isKindOfClass:[NSNumber class]]) return [v stringValue];
+    return @"";
+}
+
+static NSString *DGSongTitle(NSDictionary *s)  { return DGSongStr(s, @"title", @"name"); }
+static NSString *DGSongArtist(NSDictionary *s) { return DGSongStr(s, @"artist", @"singer"); }
+static NSString *DGSongCover(NSDictionary *s)  { return DGSongStr(s, @"cover", @"pic"); }
+
+static NSString *DGSongId(NSDictionary *s) {
+    for (NSString *k in @[@"id", @"mid", @"songmid", @"hash", @"songId", @"rid"]) {
+        NSString *v = DGSongStr(s, k, nil);
+        if (v.length) return v;
+    }
+    return @"";
+}
+
+/* Duration in milliseconds regardless of which UI produced the dict. */
+static double DGSongDurMs(NSDictionary *s) {
+    if (![s isKindOfClass:[NSDictionary class]]) return 0;
+    id v = s[@"duration"];
+    if ([v isKindOfClass:[NSNumber class]] && [v doubleValue] > 0) return [v doubleValue];
+    if ([v isKindOfClass:[NSString class]] && [v doubleValue] > 0) return [v doubleValue];
+    v = s[@"dur"];
+    if ([v isKindOfClass:[NSNumber class]] && [v doubleValue] > 0) return [v doubleValue] * 1000.0;
+    if ([v isKindOfClass:[NSString class]] && [v doubleValue] > 0) return [v doubleValue] * 1000.0;
+    return 0;
+}
+
 #pragma mark - View controller
 
 @interface DGViewController : UIViewController <WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate>
@@ -358,8 +639,29 @@ static NSString *DGQueryValue(NSString *query, NSString *key) {
 @property (nonatomic, strong) NSTimer *sleepTimer;
 @property (nonatomic, assign) BOOL endOfTrackStop;
 @property (nonatomic, assign) BOOL timerFired;
+/* Wall-clock deadline of the sleep timer (epoch seconds, 0 = off). Checked
+   against [NSDate date] on a short repeating timer so suspension/drift of the
+   run loop cannot lose the shot. */
+@property (nonatomic, assign) NSTimeInterval timerDeadline;
+/* Playback queue mirrored from the page (DG.setQueue). Native owns auto-advance
+   so it keeps working while the WKWebView process is suspended in background. */
+@property (nonatomic, strong) NSMutableArray *queue;
+@property (nonatomic, assign) NSInteger queueIdx;
+@property (nonatomic, copy) NSString *queueMode;   /* LOOP / SINGLE / SHUFFLE */
+@property (nonatomic, strong) NSDictionary *nowPlaying;
+@property (nonatomic, assign) BOOL resolvingNext;
+@property (nonatomic, assign) NSInteger playGen;
 - (void)handleSetTimer:(NSDictionary *)b;
 - (void)fireSleepTimer;
+- (void)onForeground;
+- (void)handleQueue:(NSDictionary *)b;
+- (void)startPlaybackURL:(NSString *)us;
+- (void)advanceNative:(NSInteger)dir fromEnd:(BOOL)fromEnd;
+- (void)tryAdvanceOrder:(NSArray *)order at:(NSInteger)pos fromEnd:(BOOL)fromEnd;
+- (NSString *)musicInfoJSONForSong:(NSDictionary *)s;
+- (void)setupRemoteCommands;
+- (void)updateNowPlaying;
+- (void)pushSyncState;
 @end
 
 @implementation DGViewController
@@ -374,7 +676,10 @@ static NSString *DGQueryValue(NSString *query, NSString *key) {
     AVAudioSession *session = [AVAudioSession sharedInstance];
     [session setCategory:AVAudioSessionCategoryPlayback error:nil];
     [session setActive:YES error:nil];
-    [session setActive:YES error:nil];
+
+    self.queue = [NSMutableArray array];
+    self.queueMode = @"LOOP";
+    [self setupRemoteCommands];
 
     WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
     cfg.allowsInlineMediaPlayback = YES;
@@ -477,6 +782,7 @@ static NSString *DGQueryValue(NSString *query, NSString *key) {
     else if ([op isEqualToString:@"download"])     { [self handleDownload:b]; }
     else if ([op isEqualToString:@"store"])        { [self saveState:b[@"json"]]; }
     else if ([op isEqualToString:@"play"])         { [self handlePlay:b]; }
+    else if ([op isEqualToString:@"queue"])        { [self handleQueue:b]; }
     else if ([op isEqualToString:@"pause"])        { [self handlePlayerPause]; }
     else if ([op isEqualToString:@"resume"])       { [self handlePlayerResume]; }
     else if ([op isEqualToString:@"seek"])         { [self handlePlayerSeek:b]; }
@@ -710,6 +1016,66 @@ static NSString *DGQueryValue(NSString *query, NSString *key) {
     [self evalJS:[NSString stringWithFormat:@"if(window.__player)window.__player(%@);", json]];
 }
 
+- (void)handleQueue:(NSDictionary *)b {
+    if (!self.queue) self.queue = [NSMutableArray array];
+    NSString *listJson = [b[@"list"] isKindOfClass:[NSString class]] ? b[@"list"] : nil;
+    if (listJson.length) {
+        NSData *d = [listJson dataUsingEncoding:NSUTF8StringEncoding];
+        id arr = [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL];
+        if ([arr isKindOfClass:[NSArray class]]) {
+            self.queue = [NSMutableArray arrayWithArray:(NSArray *)arr];
+        }
+    }
+    NSInteger idx = [b[@"idx"] integerValue];
+    NSString *mode = [[b[@"mode"] description] uppercaseString];
+    if (mode.length) self.queueMode = mode;
+    if (!self.queueMode.length) self.queueMode = @"LOOP";
+    NSInteger count = (NSInteger)self.queue.count;
+    if (idx < 0) idx = 0;
+    if (count > 0 && idx >= count) idx = 0;
+    self.queueIdx = idx;
+    if (count > 0) {
+        id s = self.queue[(NSUInteger)idx];
+        if ([s isKindOfClass:[NSDictionary class]]) self.nowPlaying = s;
+    }
+    NSLog(@"[DG] queue synced: %ld songs, idx=%ld, mode=%@", (long)count, (long)idx, self.queueMode);
+}
+
+- (NSString *)musicInfoJSONForSong:(NSDictionary *)s {
+    NSString *source = DGSongStr(s, @"source", nil);
+    NSString *sid = DGSongId(s);
+    NSString *title = DGSongTitle(s);
+    NSString *artist = DGSongArtist(s);
+    NSString *album = DGSongStr(s, @"album", @"albumName");
+    NSString *cover = DGSongCover(s);
+    double durMs = DGSongDurMs(s);
+    NSMutableDictionary *info = [@{
+        @"source": source ?: @"",
+        @"songmid": sid, @"id": sid, @"rid": sid, @"hash": sid,
+        @"name": title ?: @"", @"title": title ?: @"",
+        @"singer": artist ?: @"", @"artist": artist ?: @"",
+        @"interval": @((NSInteger)llround(durMs / 1000.0)),
+        @"contentId": sid, @"copyrightId": sid, @"songId": sid, @"mediaMid": @"",
+        @"album": album ?: @"", @"albumName": album ?: @"", @"cover": cover ?: @"",
+        @"types": @[@{@"type": @"320k", @"size": @"0"},
+                    @{@"type": @"128k", @"size": @"0"},
+                    @{@"type": @"flac", @"size": @"0"}],
+        @"_types": @{@"128k": @{@"size": @"0"},
+                     @"320k": @{@"size": @"0"},
+                     @"flac": @{@"size": @"0"}}
+    } mutableCopy];
+    if ([s[@"extra"] isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *ex = s[@"extra"];
+        for (id k in ex) {
+            if ([k isKindOfClass:[NSString class]] && ex[k] && ex[k] != [NSNull null]) info[k] = ex[k];
+        }
+    }
+    NSString *bvid = DGSongStr(s, @"bvid", nil);
+    if (bvid.length) info[@"bvid"] = bvid;
+    NSData *d = [NSJSONSerialization dataWithJSONObject:info options:0 error:NULL];
+    return d ? ([[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: @"{}") : @"{}";
+}
+
 - (void)handlePlay:(NSDictionary *)b {
     NSString *us = [b[@"url"] isKindOfClass:[NSString class]] ? b[@"url"] : @"";
     NSURL *url = [NSURL URLWithString:us];
@@ -717,7 +1083,14 @@ static NSString *DGQueryValue(NSString *query, NSString *key) {
         [self pushPlayerEvent:@{@"ev": @"error", @"msg": @"bad_url"}];
         return;
     }
+    [self startPlaybackURL:us];
+}
 
+- (void)startPlaybackURL:(NSString *)us {
+    NSURL *url = [NSURL URLWithString:us];
+    if (!url || !url.scheme) return;
+
+    self.playGen += 1;
     [self stopPlayer];
 
     NSMutableDictionary *assetOpts = [NSMutableDictionary dictionary];
@@ -748,7 +1121,122 @@ static NSString *DGQueryValue(NSString *query, NSString *key) {
                                                               usingBlock:^(CMTime t) { [weakSelf playerTick]; }];
 
     [self.player play];
+    [self updateNowPlaying];
     [self pushPlayerEvent:@{@"ev": @"loadstart", @"url": us, @"referer": referer ?: @""}];
+}
+
+/* ============ native queue advance (works while backgrounded / locked) ============ */
+
+- (void)onItemEnded:(NSNotification *)n {
+    /* "Stop after this track" is honoured here in the native layer. Doing it in
+       JS alone is unreliable: if the JS handler bails out (or the web process
+       is throttled) the item still ends and the app would keep playing the
+       next track. */
+    if (self.endOfTrackStop) {
+        self.endOfTrackStop = NO;
+        self.timerDeadline = 0;
+        [self.sleepTimer invalidate];
+        self.sleepTimer = nil;
+        [self.player pause];
+        [self updateNowPlaying];
+        [self pushPlayerEvent:@{@"ev": @"endstop"}];
+        return;
+    }
+    /* WKWebView's JS is frozen once the app is in background / screen locked,
+       so the page's `ended` handler will never run. Advance the queue here in
+       the app process: resolve the next song's URL with the JSContext engine
+       and hand it straight to AVPlayer. */
+    if (self.queue.count > 0) {
+        [self advanceNative:1 fromEnd:YES];
+        return;
+    }
+    [self pushPlayerEvent:@{@"ev": @"ended"}];
+}
+
+- (void)advanceNative:(NSInteger)dir fromEnd:(BOOL)fromEnd {
+    if (self.resolvingNext) return;
+    NSInteger count = (NSInteger)self.queue.count;
+    if (count <= 0) {
+        if (fromEnd) [self pushPlayerEvent:@{@"ev": @"ended"}];
+        return;
+    }
+    self.resolvingNext = YES;
+    self.playGen += 1;
+    NSInteger idx = self.queueIdx;
+    if (idx < 0 || idx >= count) idx = 0;
+    NSString *mode = self.queueMode.length ? self.queueMode : @"LOOP";
+
+    NSMutableArray *order = [NSMutableArray array];
+    if (fromEnd && [mode isEqualToString:@"SINGLE"]) {
+        [order addObject:@(idx)];
+    } else if ([mode isEqualToString:@"SHUFFLE"]) {
+        NSInteger n = idx;
+        if (count > 1) {
+            while (n == idx) n = (NSInteger)arc4random_uniform((uint32_t)count);
+        }
+        [order addObject:@(n)];
+    }
+    /* candidates for retry / fallback: next tracks in the given direction */
+    for (NSInteger i = 1; i <= count && order.count < 6; i++) {
+        NSInteger n = (idx + dir * i) % count;
+        if (n < 0) n += count;
+        if (![order containsObject:@(n)]) [order addObject:@(n)];
+    }
+    [self tryAdvanceOrder:order at:0 fromEnd:fromEnd];
+}
+
+- (void)tryAdvanceOrder:(NSArray *)order at:(NSInteger)pos fromEnd:(BOOL)fromEnd {
+    if (pos >= (NSInteger)order.count) {
+        self.resolvingNext = NO;
+        if (fromEnd) [self pushPlayerEvent:@{@"ev": @"ended"}];
+        return;
+    }
+    NSInteger nextIdx = [order[(NSUInteger)pos] integerValue];
+    if (nextIdx < 0 || nextIdx >= (NSInteger)self.queue.count) {
+        [self tryAdvanceOrder:order at:pos + 1 fromEnd:fromEnd];
+        return;
+    }
+    id obj = self.queue[(NSUInteger)nextIdx];
+    if (![obj isKindOfClass:[NSDictionary class]]) {
+        [self tryAdvanceOrder:order at:pos + 1 fromEnd:fromEnd];
+        return;
+    }
+    NSDictionary *song = (NSDictionary *)obj;
+    NSString *source = DGSongStr(song, @"source", nil);
+    if (!source.length) {
+        [self tryAdvanceOrder:order at:pos + 1 fromEnd:fromEnd];
+        return;
+    }
+    NSString *title = DGSongTitle(song) ?: @"";
+    NSString *artist = DGSongArtist(song) ?: @"";
+    NSString *infoJson = [self musicInfoJSONForSong:song];
+
+    [self pushPlayerEvent:@{@"ev": @"resolving", @"idx": @(nextIdx),
+                            @"title": title, @"artist": artist}];
+    __weak typeof(self) ws = self;
+    NSInteger gen = self.playGen;
+    [[DGResolver shared] resolveSource:source quality:@"320k" infoJson:infoJson
+                            completion:^(NSString *url) {
+        DGViewController *ss = ws;
+        if (!ss) return;
+        /* A newer play/advance started while we were resolving -> discard. */
+        if (gen != ss.playGen) return;
+        NSString *u = url ?: @"";
+        if (u.length < 8 || ![u hasPrefix:@"http"]) {
+            NSLog(@"[DG] native resolve failed idx=%ld %@ %@ - %@", (long)nextIdx, source,
+                  DGSongId(song), title);
+            [ss tryAdvanceOrder:order at:pos + 1 fromEnd:fromEnd];
+            return;
+        }
+        ss.queueIdx = nextIdx;
+        ss.nowPlaying = song;
+        ss.resolvingNext = NO;
+        [ss startPlaybackURL:u];
+        [ss pushPlayerEvent:@{@"ev": @"track", @"idx": @(nextIdx),
+                              @"title": title, @"artist": artist,
+                              @"cover": DGSongCover(song) ?: @"",
+                              @"durMs": @(DGSongDurMs(song))}];
+    }];
 }
 
 - (void)playerTick {
@@ -779,6 +1267,7 @@ static NSString *DGQueryValue(NSString *query, NSString *key) {
         ev[@"code"] = @((long)e.code);
     }
     [self pushPlayerEvent:ev];
+    [self updateNowPlaying];
 
     float rate = self.player.rate;
     if ((rate > 0.01f) != (self.playerLastRate > 0.01f)) {
@@ -787,55 +1276,51 @@ static NSString *DGQueryValue(NSString *query, NSString *key) {
     }
 }
 
-- (void)onItemEnded:(NSNotification *)n {
-    /* "Stop after this track" is honoured here in the native layer. Doing it in
-       JS alone is unreliable: if the JS handler bails out (or the web process
-       is throttled) the item still ends and the app would keep playing the
-       next track. */
-    if (self.endOfTrackStop) {
-        self.endOfTrackStop = NO;
-        [self.sleepTimer invalidate];
-        self.sleepTimer = nil;
-        [self.player pause];
-        [self pushPlayerEvent:@{@"ev": @"endstop"}];
-        return;
-    }
-    [self pushPlayerEvent:@{@"ev": @"ended"}];
-}
 - (void)onItemStalled:(NSNotification *)n { [self pushPlayerEvent:@{@"ev": @"stalled"}]; }
 
 - (void)handleSetTimer:(NSDictionary *)b {
-    [self.sleepTimer invalidate];
-    self.sleepTimer = nil;
     self.endOfTrackStop = [b[@"endstop"] boolValue];
     self.timerFired = NO;
 
     double untilMs = [b[@"until"] doubleValue];
     if (untilMs <= 0) {
-        [self evalJS:@"window.__dgLog&&window.__dgLog('timer','native timer cleared');"];
+        self.timerDeadline = 0;
+        [self.sleepTimer invalidate];
+        self.sleepTimer = nil;
         return;
     }
-    NSTimeInterval delay = (untilMs / 1000.0) - [[NSDate date] timeIntervalSince1970];
-    if (delay <= 0) { [self fireSleepTimer]; return; }
+    double deadline = untilMs / 1000.0;
+    self.timerDeadline = deadline;
+    if (deadline <= [[NSDate date] timeIntervalSince1970]) { [self fireSleepTimer]; return; }
 
+    /* Repeating short timer checked against wall-clock time: keeps firing in
+       background while audio is active, and self-heals if one tick is delayed
+       (or if the app was suspended past the deadline and comes back). */
+    [self.sleepTimer invalidate];
     __weak typeof(self) weakSelf = self;
-    NSTimer *t = [NSTimer timerWithTimeInterval:delay
-                                        repeats:NO
-                                          block:^(NSTimer *tt) { [weakSelf fireSleepTimer]; }];
-    /* NSRunLoopCommonModes keeps it firing even while a scroll view is tracking. */
+    NSTimer *t = [NSTimer timerWithTimeInterval:0.5
+                                        repeats:YES
+                                          block:^(NSTimer *tt) {
+        DGViewController *ss = weakSelf;
+        if (!ss) return;
+        if (ss.timerDeadline > 0 && [[NSDate date] timeIntervalSince1970] >= ss.timerDeadline) {
+            [ss fireSleepTimer];
+        }
+    }];
     [[NSRunLoop mainRunLoop] addTimer:t forMode:NSRunLoopCommonModes];
     self.sleepTimer = t;
-    [self evalJS:[NSString stringWithFormat:
-                  @"window.__dgLog&&window.__dgLog('timer','native armed %.0fs');", delay]];
+    NSLog(@"[DG] native sleep timer armed, %.0fs left", deadline - [[NSDate date] timeIntervalSince1970]);
 }
 
 - (void)fireSleepTimer {
     if (self.timerFired) return;
     self.timerFired = YES;
     self.endOfTrackStop = NO;
+    self.timerDeadline = 0;
     [self.sleepTimer invalidate];
     self.sleepTimer = nil;
     [self.player pause];
+    [self updateNowPlaying];
     [self pushPlayerEvent:@{@"ev": @"timerfired"}];
 }
 
@@ -846,11 +1331,12 @@ static NSString *DGQueryValue(NSString *query, NSString *key) {
                             @"code": @((long)e.code)}];
 }
 
-- (void)handlePlayerPause  { [self.player pause]; }
+- (void)handlePlayerPause  { [self.player pause]; [self updateNowPlaying]; }
 - (void)handlePlayerResume {
     if (!self.player) return;
     [[AVAudioSession sharedInstance] setActive:YES error:nil];
     [self.player play];
+    [self updateNowPlaying];
 }
 
 - (void)handlePlayerSeek:(NSDictionary *)b {
@@ -872,6 +1358,115 @@ static NSString *DGQueryValue(NSString *query, NSString *key) {
     self.player = nil;
     self.playerUrl = nil;
     self.playerLastRate = 0.0f;
+    self.resolvingNext = NO;
+}
+
+#pragma mark - Now Playing / remote commands / foreground sync
+
+- (void)setupRemoteCommands {
+    MPRemoteCommandCenter *rc = [MPRemoteCommandCenter sharedCommandCenter];
+    __weak typeof(self) ws = self;
+    [rc.playCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [ws handlePlayerResume]; });
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    [rc.pauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [ws handlePlayerPause]; });
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    [rc.togglePlayPauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            DGViewController *ss = ws;
+            if (!ss) return;
+            if (ss.player && ss.player.rate > 0.01f) [ss handlePlayerPause];
+            else [ss handlePlayerResume];
+        });
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    [rc.nextTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [ws advanceNative:1 fromEnd:NO]; });
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+    [rc.previousTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [ws advanceNative:-1 fromEnd:NO]; });
+        return MPRemoteCommandHandlerStatusSuccess;
+    }];
+}
+
+- (void)updateNowPlaying {
+    NSMutableDictionary *info = [NSMutableDictionary dictionary];
+    NSDictionary *song = self.nowPlaying;
+    if (song) {
+        NSString *t = DGSongTitle(song), *a = DGSongArtist(song);
+        if (t.length) info[MPMediaItemPropertyTitle] = t;
+        if (a.length) info[MPMediaItemPropertyArtist] = a;
+    }
+    double dur = 0, pos = 0;
+    if (self.player) {
+        pos = CMTimeGetSeconds(self.player.currentTime);
+        if (!isfinite(pos) || pos < 0) pos = 0;
+        if (self.player.currentItem) {
+            dur = CMTimeGetSeconds(self.player.currentItem.duration);
+            if (!isfinite(dur) || dur < 0) dur = 0;
+        }
+    }
+    if (dur <= 0 && song) dur = DGSongDurMs(song) / 1000.0;
+    info[MPMediaItemPropertyPlaybackDuration] = @(dur);
+    info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(pos);
+    float rate = self.player ? self.player.rate : 0;
+    info[MPNowPlayingInfoPropertyPlaybackRate] = @(rate > 0.01f ? rate : 0.0);
+    [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = info;
+}
+
+- (void)onForeground {
+    if (self.timerDeadline > 0 && [[NSDate date] timeIntervalSince1970] >= self.timerDeadline) {
+        [self fireSleepTimer];
+    }
+    [self updateNowPlaying];
+    [self pushSyncState];
+}
+
+- (void)pushSyncState {
+    NSDictionary *song = self.nowPlaying;
+    double pos = 0, dur = 0;
+    if (self.player) {
+        pos = CMTimeGetSeconds(self.player.currentTime);
+        if (!isfinite(pos) || pos < 0) pos = 0;
+        if (self.player.currentItem) {
+            dur = CMTimeGetSeconds(self.player.currentItem.duration);
+            if (!isfinite(dur) || dur < 0) dur = 0;
+        }
+    }
+    double durMs = DGSongDurMs(song);
+    if (dur <= 0 && durMs > 0) dur = durMs / 1000.0;
+    if (durMs <= 0 && dur > 0) durMs = dur * 1000.0;
+
+    NSArray *q = self.queue ?: @[];
+    NSData *qd = [NSJSONSerialization dataWithJSONObject:q options:0 error:NULL];
+    NSString *qjson = qd ? ([[NSString alloc] initWithData:qd encoding:NSUTF8StringEncoding] ?: @"[]") : @"[]";
+
+    NSInteger tleft = 0;
+    if (self.timerDeadline > 0) {
+        double left = self.timerDeadline - [[NSDate date] timeIntervalSince1970];
+        tleft = left > 0 ? (NSInteger)ceil(left) : 0;
+    }
+    BOOL playing = self.player && self.player.rate > 0.01f;
+    NSDictionary *ev = @{
+        @"ev": @"sync",
+        @"list": qjson,
+        @"idx": @(self.queueIdx),
+        @"mode": self.queueMode ?: @"LOOP",
+        @"has": @(self.player != nil),
+        @"title": DGSongTitle(song) ?: @"",
+        @"artist": DGSongArtist(song) ?: @"",
+        @"cover": DGSongCover(song) ?: @"",
+        @"durMs": @(durMs),
+        @"pos": @(pos),
+        @"playing": @(playing),
+        @"timer": @(tleft),
+        @"endstop": @(self.endOfTrackStop)
+    };
+    [self pushPlayerEvent:ev];
 }
 
 #pragma mark - WKNavigationDelegate / WKUIDelegate
@@ -879,6 +1474,7 @@ static NSString *DGQueryValue(NSString *query, NSString *key) {
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     [self pushState];
     [self evalJS:@"if(window.__onHostReady)window.__onHostReady();"];
+    [self pushSyncState];
 }
 
 - (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
@@ -917,6 +1513,17 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     self.window.rootViewController = [[DGViewController alloc] init];
     [self.window makeKeyAndVisible];
     return YES;
+}
+- (void)applicationDidEnterBackground:(UIApplication *)application {
+    NSLog(@"[DG] entered background");
+}
+- (void)applicationWillEnterForeground:(UIApplication *)application {
+    UIViewController *r = self.window.rootViewController;
+    if ([r isKindOfClass:[DGViewController class]]) [(DGViewController *)r onForeground];
+}
+- (void)applicationDidBecomeActive:(UIApplication *)application {
+    UIViewController *r = self.window.rootViewController;
+    if ([r isKindOfClass:[DGViewController class]]) [(DGViewController *)r onForeground];
 }
 @end
 

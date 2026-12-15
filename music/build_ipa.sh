@@ -30,6 +30,8 @@ xcrun --sdk iphoneos clang \
   -framework WebKit \
   -framework AVFoundation \
   -framework CoreMedia \
+  -framework JavaScriptCore \
+  -framework MediaPlayer \
   -framework CoreFoundation \
   -framework CoreGraphics \
   -o "$APP" main.m
